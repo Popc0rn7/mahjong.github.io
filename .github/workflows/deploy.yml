@@ -1,0 +1,115 @@
+name: Deploy to Server
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+env:
+  NODE_VERSION: '22'
+
+jobs:
+  deploy:
+    runs-on: ubuntu-22.04
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Create production archive
+        run: |
+          # 创建生产环境部署包
+          # 包含：前端构建产物 + 后端源码 + 配置文件
+          tar -czf production.tar.gz \
+            dist/ \
+            server/ \
+            package.json \
+            ecosystem.config.js \
+            nginx.conf \
+            package-lock.json
+
+      - name: Copy files to server
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USERNAME }}
+          password: ${{ secrets.SSH_PASSWORD }}
+          port: 22
+          source: "production.tar.gz"
+          target: "/tmp/"
+
+      - name: Deploy on server
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USERNAME }}
+          password: ${{ secrets.SSH_PASSWORD }}
+          port: 22
+          script: |
+            set -e
+            
+            echo "🚀 开始部署..."
+            
+            # 配置部署目录
+            DEPLOY_DIR="/home/mahjong"
+            mkdir -p $DEPLOY_DIR
+            cd $DEPLOY_DIR
+            
+            echo "📦 解压部署文件..."
+            tar -xzf /tmp/production.tar.gz -C $DEPLOY_DIR
+            rm /tmp/production.tar.gz
+            
+            echo "📦 安装生产依赖..."
+            npm ci --production --prefer-offline
+            
+            echo "📝 更新nginx配置..."
+            sudo cp nginx.conf /etc/nginx/sites-available/chaotic-mahjong
+            
+            # 创建nginx软链接（如果不存在）
+            if [ ! -L /etc/nginx/sites-enabled/chaotic-mahjong ]; then
+              sudo ln -s /etc/nginx/sites-available/chaotic-mahjong /etc/nginx/sites-enabled/
+            fi
+            
+            # 测试并重载nginx
+            sudo nginx -t && sudo systemctl reload nginx
+            echo "✅ Nginx配置已更新"
+            
+            echo "🎮 启动应用服务..."
+            # 使用PM2管理应用
+            if pm2 list | grep -q chaotic-mahjong; then
+              # 应用已存在，重启
+              pm2 restart chaotic-mahjong --update-env
+            else
+              # 应用不存在，启动
+              pm2 start ecosystem.config.js --env production
+            fi
+            
+            # 保存PM2配置以便开机自启
+            pm2 save
+            echo "✅ PM2配置已保存"
+            
+            # 等待服务启动
+            sleep 3
+            
+            echo "📊 服务状态："
+            pm2 status
+            
+            echo "✅ 部署完成！"
+
+      - name: Cleanup
+        run: rm -f production.tar.gz
+
+      - name: Deployment success
+        run: echo "🎉 部署成功！"
